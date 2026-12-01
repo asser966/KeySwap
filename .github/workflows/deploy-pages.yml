@@ -1,0 +1,64 @@
+name: Deploy static site to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+      - name: Stage static site
+        env:
+          KEYSWAP_SUPABASE_URL: ${{ vars.KEYSWAP_SUPABASE_URL }}
+          KEYSWAP_SUPABASE_ANON_KEY: ${{ vars.KEYSWAP_SUPABASE_ANON_KEY }}
+        run: |
+          mkdir site
+          cp index.html app.js styles.css config.js site/
+          node <<'NODE'
+          const fs = require('node:fs');
+          const supabaseUrl = process.env.KEYSWAP_SUPABASE_URL;
+          const supabaseAnonKey = process.env.KEYSWAP_SUPABASE_ANON_KEY;
+
+          if (supabaseUrl || supabaseAnonKey) {
+            if (!supabaseUrl || !supabaseAnonKey) {
+              console.error('Set both Supabase Actions variables or leave both unset.');
+              process.exit(1);
+            }
+
+            const config = { supabaseUrl, supabaseAnonKey };
+            fs.writeFileSync(
+              'site/config.js',
+              `window.KEYSWAP_CONFIG = Object.freeze(${JSON.stringify(config, null, 2)});\n`
+            );
+          }
+          NODE
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

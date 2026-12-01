@@ -56,6 +56,26 @@ and native remapping are not implemented. Those platforms need separate
 native hosts, input hooks, and platform-specific permissions before they can
 change typing in other apps.
 
+## GitHub Pages deployment
+
+The static browser app can be deployed to GitHub Pages by
+`.github/workflows/deploy-pages.yml`. It stages the app files at the artifact
+root; their relative asset paths work on both a custom domain and a project
+URL such as `https://<owner>.github.io/KeySwap/`. Set the repository's Pages
+source to **GitHub Actions** in Settings > Pages; the workflow cannot enable
+Pages itself without a separate, higher-privilege token. A push to `main`
+deploys the site once that workflow is on the default branch; it can also be
+started manually from Actions.
+
+The visual editor works without account configuration. To enable Supabase
+account features without committing credentials, set the repository Actions
+variables `KEYSWAP_SUPABASE_URL` and `KEYSWAP_SUPABASE_ANON_KEY`; the workflow
+uses them to generate the deployed `config.js`. The latter must be a public
+publishable/anon key, never a service-role key. Add the exact Pages URL to
+Supabase Auth's site URL and redirect allow-list and configure the required
+providers there. Without those variables, sign-in controls explain that
+Supabase configuration is required; local editing remains available.
+
 For browser account features, serve the web version from an HTTP(S) origin (not
 `file://`) and use that exact origin for Supabase Auth redirects and
 `APP_BASE_URL`.
