@@ -379,6 +379,7 @@ button { color: inherit; }
 }
 .settings-popover .theme-control select, .settings-popover .platform-control select, .settings-popover .language-control select { width: 100%; }
 .settings-group .platform-status { margin: 0; }
+.settings-group .account-button { width: 100%; max-width: none; }
 .settings-plan-status { color: var(--text-primary); font-size: 12px; }
 .settings-billing-help { margin: 0; color: var(--text-muted); font-size: 11px; line-height: 1.5; }
 .settings-popover .billing-actions { justify-content: flex-start; flex-wrap: wrap; }

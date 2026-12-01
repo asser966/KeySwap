@@ -160,6 +160,7 @@ const settingsMenu = document.querySelector('#settings-menu');
 const settingsPlanStatus = document.querySelector('#settings-plan-status');
 const layoutTitle = document.querySelector('#layout-title');
 const accountButton = document.querySelector('#account-button');
+const settingsAccountButton = document.querySelector('#settings-account-button');
 const cloudMessage = document.querySelector('#cloud-message');
 const planStatus = document.querySelector('#plan-status');
 const saveLayoutForm = document.querySelector('#save-layout-form');
@@ -534,8 +535,10 @@ function updateCloudUi() {
   const signedIn = Boolean(session?.user);
   const paid = isProPlan();
   const canUseCloud = signedIn && assuranceLevel === 'aal2';
-  accountButton.textContent = signedIn ? 'Account' : 'Sign in / Sign up';
-  accountButton.title = signedIn ? `Account for ${session.user.email || 'user'}` : 'Sign in or create an account';
+  for (const button of [accountButton, settingsAccountButton]) {
+    button.textContent = signedIn ? 'Account' : 'Sign in / Sign up';
+    button.title = signedIn ? `Account for ${session.user.email || 'user'}` : 'Sign in or create an account';
+  }
   authTitle.textContent = signedIn ? 'Account security' : authMode === 'sign-up' ? 'Create your account' : 'Welcome back';
   authLoginPanel.hidden = signedIn;
   accountSessionPanel.hidden = !signedIn;
@@ -1204,9 +1207,15 @@ themeSelect.addEventListener('change', () => {
   showToast(`${themeSelect.options[themeSelect.selectedIndex].text} theme applied.`);
 });
 
-accountButton.addEventListener('click', () => {
+function openAuthDialog() {
   if (!session) setAuthMode('sign-in');
   if (!authDialog.open) authDialog.showModal();
+}
+
+accountButton.addEventListener('click', openAuthDialog);
+settingsAccountButton.addEventListener('click', () => {
+  settingsMenu.open = false;
+  openAuthDialog();
 });
 
 document.querySelector('#close-auth-dialog').addEventListener('click', () => authDialog.close());
