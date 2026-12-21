@@ -23,17 +23,27 @@ desktop app to apply the selected layout system-wide:
    `.\windows\package-windows.cmd`.
 3. Extract `artifacts\KeySwap-win-x64.zip` and run `KeySwap.exe`.
 4. Choose a language or edit key assignments, then click **Apply system-wide**
-   and confirm the Windows prompt. Click **Stop remapping** or close KeySwap to
-   restore the normal mapping.
+   and confirm the Windows prompt. To add shortcut replacements, record a
+   source combination and its replacement in **Custom shortcuts**, then click
+   **Apply shortcuts** and confirm. Shortcut definitions are saved locally,
+   but are not activated automatically when KeySwap opens. Click
+   **Stop remapping** or close KeySwap to restore the normal mapping.
 
 The Windows app uses a temporary low-level keyboard hook and Unicode key
 injection; it does not modify the registry, install a keyboard driver, or
 change Windows language settings. The hook applies only while the app runs.
-Control, Alt, and Windows shortcuts pass through unchanged. Only letters,
-digits, punctuation, and Space are
-remapped; Escape, Tab, Backspace, Enter, modifier, function, and navigation
-keys keep their normal behavior. The editor's alternate legend is mapped to
-Shift. AltGr/third-level symbols are not modeled.
+Control, Alt, and Windows shortcuts pass through unchanged unless a supported
+custom shortcut is explicitly configured. Custom source shortcuts can use
+Control, Alt, or Shift with letters, digits, punctuation, Space, or F1–F12;
+replacement combinations can also be unmodified. Windows-key combinations,
+Ctrl+Alt combinations (reserved for AltGr), and Alt+F4 are left native. Escape,
+Tab, Backspace, Enter, modifier, and navigation keys cannot be selected as
+custom shortcut keys. Only letters, digits, punctuation, and Space are
+remapped by the layout editor; its alternate legend is mapped to Shift.
+Unmatched shortcut modifiers are forwarded unchanged. Shortcut configuration
+is stored with the local editor settings; system-wide shortcut remapping is
+available only in the Windows desktop app and requires explicit confirmation
+each time it is applied.
 Windows secure screens (such as UAC prompts) and elevated applications may
 ignore injected text. The app package is self-contained for .NET but requires
 the WebView2 Runtime.
