@@ -33,6 +33,7 @@ internal sealed class MainForm : Form
         window.keySwapDesktop = Object.freeze({
           platformProfile: "windows",
           applyLayout: layout => request("apply-layout", { layout }),
+          applyShortcuts: shortcuts => request("apply-shortcuts", { shortcuts }),
           stopRemapping: () => request("stop-remapping"),
           getRemapStatus: () => request("get-status"),
           getAuthRedirectUrl: () => request("get-auth-redirect-url"),
@@ -118,6 +119,7 @@ internal sealed class MainForm : Form
                 "open-auth-url" => OpenExternalAuthUrl(root),
                 "stop-remapping" => StopRemapping(),
                 "apply-layout" => ApplyLayout(root.GetProperty("layout")),
+                "apply-shortcuts" => ApplyShortcuts(root.GetProperty("shortcuts")),
                 _ => throw new InvalidDataException("Unknown desktop action.")
             };
 
@@ -264,6 +266,85 @@ internal sealed class MainForm : Form
             active = true,
             message = $"System-wide {language} layout is active. Re-apply after editing to sync changes."
         };
+    }
+
+    private object ApplyShortcuts(JsonElement shortcutsElement)
+    {
+        if (shortcutsElement.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("The custom shortcut data is invalid.");
+
+        var shortcuts = new List<ShortcutAssignment>();
+        foreach (var item in shortcutsElement.EnumerateArray())
+        {
+            shortcuts.Add(new ShortcutAssignment(
+                ReadShortcutChord(item.GetProperty("source")),
+                ReadShortcutChord(item.GetProperty("replacement"))));
+        }
+
+        var wasActive = _remapper.IsActive;
+        if (wasActive)
+            _remapper.Pause();
+
+        DialogResult consent;
+        try
+        {
+            consent = MessageBox.Show(
+                this,
+                "Apply these custom shortcut replacements across Windows apps until you stop remapping or close KeySwap?",
+                "Confirm system-wide shortcut remapping",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2);
+        }
+        catch
+        {
+            if (wasActive)
+                _remapper.Resume();
+            throw;
+        }
+        if (consent != DialogResult.Yes)
+        {
+            if (wasActive)
+                _remapper.Resume();
+            return new
+            {
+                active = _remapper.IsActive,
+                message = _remapper.IsActive
+                    ? "The current remapping remains active; no shortcut changes were applied."
+                    : "No system-wide shortcut mapping was applied."
+            };
+        }
+
+        try
+        {
+            _remapper.ApplyShortcuts(shortcuts);
+        }
+        catch
+        {
+            if (wasActive)
+                _remapper.Resume();
+            throw;
+        }
+        return new
+        {
+            active = _remapper.IsActive,
+            message = shortcuts.Count == 0
+                ? "Custom shortcut mappings were cleared. Any active keyboard layout remains applied."
+                : $"System-wide custom shortcuts are active ({shortcuts.Count} mapping{(shortcuts.Count == 1 ? "" : "s")})."
+        };
+    }
+
+    private static ShortcutChord ReadShortcutChord(JsonElement value)
+    {
+        var modifiersElement = value.GetProperty("modifiers");
+        if (modifiersElement.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("A custom shortcut's modifiers are invalid.");
+
+        return new ShortcutChord(
+            value.GetProperty("key").GetString() ?? "",
+            modifiersElement.EnumerateArray()
+                .Select(modifier => modifier.GetString() ?? "")
+                .ToArray());
     }
 
     private void Respond(string? requestId, object? result, string? error)

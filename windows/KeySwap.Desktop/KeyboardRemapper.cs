@@ -12,10 +12,21 @@ internal sealed class KeyboardRemapper : IDisposable
     private const int WmSysKeyUp = 0x0105;
     private const uint LlkhfInjected = 0x0010;
     private const uint LlkhfLowerIlInjected = 0x0002;
-    private const uint LlkhfAltDown = 0x0020;
     private const uint KeyeventfKeyup = 0x0002;
     private const uint KeyeventfUnicode = 0x0004;
+    private const uint KeyeventfScancode = 0x0008;
     private const uint InputKeyboard = 1;
+    private const uint VkControl = 0x11;
+    private const uint VkShift = 0x10;
+    private const uint VkAlt = 0x12;
+    private const uint VkLeftControl = 0xA2;
+    private const uint VkRightControl = 0xA3;
+    private const uint VkLeftShift = 0xA0;
+    private const uint VkRightShift = 0xA1;
+    private const uint VkLeftAlt = 0xA4;
+    private const uint VkRightAlt = 0xA5;
+    private const uint VkLeftWindows = 0x5B;
+    private const uint VkRightWindows = 0x5C;
 
     private static readonly IReadOnlyDictionary<string, uint> ScanCodes =
         new Dictionary<string, uint>(StringComparer.Ordinal)
@@ -34,6 +45,7 @@ internal sealed class KeyboardRemapper : IDisposable
             ["KeyB"] = 0x30, ["KeyN"] = 0x31, ["KeyM"] = 0x32, ["Comma"] = 0x33,
             ["Period"] = 0x34, ["Slash"] = 0x35, ["Space"] = 0x39
         };
+    private static readonly IReadOnlyDictionary<string, uint> ShortcutScanCodes = CreateShortcutScanCodes();
     private static readonly HashSet<string> AllowedIds = new(
         ScanCodes.Keys.Concat(new[]
         {
@@ -46,7 +58,13 @@ internal sealed class KeyboardRemapper : IDisposable
 
     private readonly LowLevelKeyboardProc _hookCallback;
     private readonly HashSet<uint> _suppressedKeys = [];
+    private readonly HashSet<uint> _shortcutSuppressedKeys = [];
+    private readonly HashSet<uint> _physicalModifierKeys = [];
+    private readonly HashSet<uint> _bufferedModifierKeys = [];
+    private readonly HashSet<uint> _forwardedModifierKeys = [];
+    private readonly HashSet<uint> _suppressedModifierKeys = [];
     private Dictionary<uint, KeyOutput> _mapping = [];
+    private Dictionary<uint, List<ShortcutAssignment>> _shortcuts = [];
     private IntPtr _hook;
 
     public KeyboardRemapper()
@@ -55,6 +73,16 @@ internal sealed class KeyboardRemapper : IDisposable
     }
 
     public bool IsActive => _hook != IntPtr.Zero;
+
+    private static IReadOnlyDictionary<string, uint> CreateShortcutScanCodes()
+    {
+        var scanCodes = ScanCodes.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+        for (var index = 1; index <= 10; index++)
+            scanCodes.Add($"F{index}", (uint)(0x3A + index));
+        scanCodes.Add("F11", 0x57);
+        scanCodes.Add("F12", 0x58);
+        return scanCodes;
+    }
 
     public void Apply(IReadOnlyCollection<KeyAssignment> keys)
     {
@@ -89,21 +117,59 @@ internal sealed class KeyboardRemapper : IDisposable
         if (next.Count != ScanCodes.Count)
             throw new InvalidDataException("The keyboard layout is missing one or more typeable key positions.");
 
-        if (_hook != IntPtr.Zero)
-        {
-            _mapping = next;
-            return;
-        }
-
         var previous = _mapping;
         _mapping = next;
         try
         {
-            EnableHook();
+            UpdateHook();
         }
         catch
         {
             _mapping = previous;
+            throw;
+        }
+    }
+
+    public void ApplyShortcuts(IReadOnlyCollection<ShortcutAssignment> shortcuts)
+    {
+        if (shortcuts.Count > 32)
+            throw new InvalidDataException("A maximum of 32 custom shortcuts is supported.");
+
+        var sources = new HashSet<string>(StringComparer.Ordinal);
+        var next = new Dictionary<uint, List<ShortcutAssignment>>();
+        foreach (var shortcut in shortcuts)
+        {
+            var source = ValidateChord(shortcut.Source, requireModifier: true);
+            var replacement = ValidateChord(shortcut.Replacement, requireModifier: false);
+            if (source.Key == replacement.Key &&
+                source.Modifiers.SequenceEqual(replacement.Modifiers, StringComparer.Ordinal))
+                throw new InvalidDataException("A shortcut cannot replace itself.");
+
+            var signature = $"{string.Join("+", source.Modifiers)}|{source.Key}";
+            if (!sources.Add(signature))
+                throw new InvalidDataException("Each source shortcut can only be used once.");
+
+            var assignment = new ShortcutAssignment(source, replacement);
+            if (!next.TryGetValue(ShortcutScanCodes[source.Key], out var assignments))
+            {
+                assignments = [];
+                next.Add(ShortcutScanCodes[source.Key], assignments);
+            }
+            assignments.Add(assignment);
+        }
+
+        if (_shortcuts.Count > 0 && next.Count == 0)
+            FlushBufferedModifiers();
+
+        var previous = _shortcuts;
+        _shortcuts = next;
+        try
+        {
+            UpdateHook();
+        }
+        catch
+        {
+            _shortcuts = previous;
             throw;
         }
     }
@@ -113,16 +179,30 @@ internal sealed class KeyboardRemapper : IDisposable
         if (_hook == IntPtr.Zero)
             return;
 
+        RestoreSuppressedModifiers();
         if (!UnhookWindowsHookEx(_hook))
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Windows could not pause keyboard remapping.");
         _hook = IntPtr.Zero;
-        _suppressedKeys.Clear();
+        ClearHeldKeyState();
     }
 
     public void Resume()
     {
-        if (_mapping.Count > 0)
+        UpdateHook();
+    }
+
+    private void UpdateHook()
+    {
+        if (_mapping.Count > 0 || _shortcuts.Count > 0)
+        {
             EnableHook();
+            return;
+        }
+
+        if (_hook != IntPtr.Zero && !UnhookWindowsHookEx(_hook))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Windows could not disable keyboard remapping.");
+        _hook = IntPtr.Zero;
+        ClearHeldKeyState();
     }
 
     private void EnableHook()
@@ -138,21 +218,26 @@ internal sealed class KeyboardRemapper : IDisposable
 
     public void Stop()
     {
+        RestoreSuppressedModifiers();
         if (_hook != IntPtr.Zero && !UnhookWindowsHookEx(_hook))
             throw new Win32Exception(Marshal.GetLastWin32Error(), "Windows could not stop the keyboard remapping hook.");
 
         _hook = IntPtr.Zero;
         _mapping = [];
-        _suppressedKeys.Clear();
+        _shortcuts = [];
+        ClearHeldKeyState();
     }
 
     public void Dispose()
     {
         if (_hook != IntPtr.Zero)
+            RestoreSuppressedModifiers();
+        if (_hook != IntPtr.Zero)
             UnhookWindowsHookEx(_hook);
         _hook = IntPtr.Zero;
         _mapping = [];
-        _suppressedKeys.Clear();
+        _shortcuts = [];
+        ClearHeldKeyState();
     }
 
     private IntPtr HandleKeyboardEvent(int code, IntPtr message, IntPtr dataPointer)
@@ -163,14 +248,24 @@ internal sealed class KeyboardRemapper : IDisposable
         try
         {
             var data = Marshal.PtrToStructure<KeyboardHookData>(dataPointer);
-            if ((data.Flags & (LlkhfInjected | LlkhfLowerIlInjected)) != 0 ||
-                (data.Flags & 0x01) != 0 ||
-                !_mapping.TryGetValue(data.ScanCode, out var output))
+            if ((data.Flags & (LlkhfInjected | LlkhfLowerIlInjected)) != 0)
                 return CallNextHookEx(_hook, code, message, dataPointer);
 
             var eventType = message.ToInt32();
+            if (TryGetModifierKey(data, out var modifierKey, out var isWindowsModifier))
+            {
+                if (isWindowsModifier)
+                    return CallNextHookEx(_hook, code, message, dataPointer);
+
+                var modifierResult = HandleModifierEvent(modifierKey, eventType, code, message, dataPointer);
+                if (modifierResult.HasValue)
+                    return modifierResult.Value;
+            }
+
             if (eventType is WmKeyUp or WmSysKeyUp)
             {
+                if (_shortcutSuppressedKeys.Remove(data.ScanCode))
+                    return new IntPtr(1);
                 return _suppressedKeys.Remove(data.ScanCode)
                     ? new IntPtr(1)
                     : CallNextHookEx(_hook, code, message, dataPointer);
@@ -179,16 +274,40 @@ internal sealed class KeyboardRemapper : IDisposable
             if (eventType is not (WmKeyDown or WmSysKeyDown))
                 return CallNextHookEx(_hook, code, message, dataPointer);
 
+            if (_shortcutSuppressedKeys.Contains(data.ScanCode))
+                return new IntPtr(1);
+
+            if ((data.Flags & 0x01) == 0 &&
+                _shortcuts.TryGetValue(data.ScanCode, out var candidates) &&
+                TryFindShortcut(candidates, out var shortcut))
+            {
+                if (SendReplacementShortcut(shortcut.Replacement))
+                {
+                    _shortcutSuppressedKeys.Add(data.ScanCode);
+                    _suppressedModifierKeys.UnionWith(_bufferedModifierKeys);
+                    _bufferedModifierKeys.Clear();
+                    return new IntPtr(1);
+                }
+
+                FlushBufferedModifiers();
+                return CallNextHookEx(_hook, code, message, dataPointer);
+            }
+
+            if (_shortcuts.Count > 0)
+                FlushBufferedModifiers();
+
+            if ((data.Flags & 0x01) != 0 ||
+                !_mapping.TryGetValue(data.ScanCode, out var output))
+                return CallNextHookEx(_hook, code, message, dataPointer);
+
             if (_suppressedKeys.Contains(data.ScanCode))
             {
-                if ((data.Flags & LlkhfAltDown) == 0 &&
-                    !HasShortcutModifier() &&
-                    !SendMappedText(output))
+                if (!HasShortcutModifier() && !SendMappedText(output))
                     return CallNextHookEx(_hook, code, message, dataPointer);
                 return new IntPtr(1);
             }
 
-            if ((data.Flags & LlkhfAltDown) != 0 || HasShortcutModifier())
+            if (HasShortcutModifier())
                 return CallNextHookEx(_hook, code, message, dataPointer);
 
             if (!SendMappedText(output))
@@ -200,6 +319,271 @@ internal sealed class KeyboardRemapper : IDisposable
         {
             return CallNextHookEx(_hook, code, message, dataPointer);
         }
+    }
+
+    private IntPtr? HandleModifierEvent(
+        uint modifierKey,
+        int eventType,
+        int code,
+        IntPtr message,
+        IntPtr dataPointer)
+    {
+        var isDown = eventType is WmKeyDown or WmSysKeyDown;
+        var isUp = eventType is WmKeyUp or WmSysKeyUp;
+        if (!isDown && !isUp)
+            return null;
+
+        if (isDown)
+        {
+            if (_shortcuts.Count == 0)
+                return _forwardedModifierKeys.Contains(modifierKey)
+                    ? new IntPtr(1)
+                    : CallNextHookEx(_hook, code, message, dataPointer);
+
+            _physicalModifierKeys.Add(modifierKey);
+            if (_forwardedModifierKeys.Contains(modifierKey) ||
+                _bufferedModifierKeys.Contains(modifierKey))
+                return new IntPtr(1);
+
+            _bufferedModifierKeys.Add(modifierKey);
+            if (IsModifierHeld(VkLeftControl, VkRightControl) &&
+                IsModifierHeld(VkLeftAlt, VkRightAlt))
+                FlushBufferedModifiers();
+            return new IntPtr(1);
+        }
+
+        _physicalModifierKeys.Remove(modifierKey);
+        if (_suppressedModifierKeys.Remove(modifierKey))
+        {
+            _bufferedModifierKeys.Remove(modifierKey);
+            return new IntPtr(1);
+        }
+
+        if (_bufferedModifierKeys.Contains(modifierKey))
+        {
+            FlushBufferedModifiers();
+            SendVirtualKey(modifierKey, keyUp: true);
+            _forwardedModifierKeys.Remove(modifierKey);
+            return new IntPtr(1);
+        }
+
+        if (_forwardedModifierKeys.Remove(modifierKey))
+        {
+            SendVirtualKey(modifierKey, keyUp: true);
+            return new IntPtr(1);
+        }
+
+        return CallNextHookEx(_hook, code, message, dataPointer);
+    }
+
+    private bool IsModifierHeld(uint leftKey, uint rightKey) =>
+        _physicalModifierKeys.Contains(leftKey) ||
+        _physicalModifierKeys.Contains(rightKey) ||
+        IsKeyDown((int)leftKey) ||
+        IsKeyDown((int)rightKey);
+
+    private bool TryFindShortcut(
+        IEnumerable<ShortcutAssignment> candidates,
+        out ShortcutAssignment shortcut)
+    {
+        shortcut = null!;
+        if (IsKeyDown((int)VkLeftWindows) || IsKeyDown((int)VkRightWindows))
+            return false;
+
+        var pressed = new HashSet<string>(StringComparer.Ordinal);
+        AddPressedModifier(pressed, "Control", VkLeftControl, VkRightControl, VkControl);
+        AddPressedModifier(pressed, "Alt", VkLeftAlt, VkRightAlt, VkAlt);
+        AddPressedModifier(pressed, "Shift", VkLeftShift, VkRightShift, VkShift);
+
+        foreach (var candidate in candidates)
+        {
+            if (pressed.SetEquals(candidate.Source.Modifiers))
+            {
+                shortcut = candidate;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void AddPressedModifier(
+        HashSet<string> pressed,
+        string name,
+        uint leftKey,
+        uint rightKey,
+        uint genericKey)
+    {
+        if (_physicalModifierKeys.Contains(leftKey) ||
+            _physicalModifierKeys.Contains(rightKey) ||
+            IsKeyDown((int)leftKey) ||
+            IsKeyDown((int)rightKey) ||
+            IsKeyDown((int)genericKey))
+            pressed.Add(name);
+    }
+
+    private bool SendReplacementShortcut(ShortcutChord replacement)
+    {
+        var heldModifiers = _forwardedModifierKeys
+            .Where(_physicalModifierKeys.Contains)
+            .ToArray();
+        foreach (var modifier in heldModifiers)
+            SendVirtualKey(modifier, keyUp: true);
+
+        var outputModifiers = replacement.Modifiers.Select(GetModifierVirtualKey).ToArray();
+        var inputs = new List<Input>(outputModifiers.Length * 2 + 2);
+        inputs.AddRange(outputModifiers.Select(modifier => CreateVirtualKeyInput(modifier, false)));
+        var scanCode = ShortcutScanCodes[replacement.Key];
+        inputs.Add(CreateScanCodeInput(scanCode, false));
+        inputs.Add(CreateScanCodeInput(scanCode, true));
+        inputs.AddRange(outputModifiers.Reverse().Select(modifier => CreateVirtualKeyInput(modifier, true)));
+
+        var sent = SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<Input>());
+        if (sent != inputs.Count)
+        {
+            SendInput(1, [CreateScanCodeInput(scanCode, true)], Marshal.SizeOf<Input>());
+            foreach (var modifier in outputModifiers.Reverse())
+                SendVirtualKey(modifier, keyUp: true);
+            foreach (var modifier in heldModifiers)
+                SendVirtualKey(modifier, keyUp: false);
+            return false;
+        }
+
+        foreach (var modifier in heldModifiers)
+            SendVirtualKey(modifier, keyUp: false);
+        return true;
+    }
+
+    private void FlushBufferedModifiers()
+    {
+        if (_bufferedModifierKeys.Count == 0)
+            return;
+
+        var inputs = _bufferedModifierKeys
+            .Select(modifier => CreateVirtualKeyInput(modifier, false))
+            .ToArray();
+        if (SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<Input>()) != inputs.Length)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Windows could not forward a held shortcut modifier.");
+
+        _forwardedModifierKeys.UnionWith(_bufferedModifierKeys);
+        _bufferedModifierKeys.Clear();
+    }
+
+    private static void SendVirtualKey(uint key, bool keyUp)
+    {
+        var input = CreateVirtualKeyInput(key, keyUp);
+        if (SendInput(1, [input], Marshal.SizeOf<Input>()) != 1)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Windows could not forward a shortcut modifier.");
+    }
+
+    private void RestoreSuppressedModifiers()
+    {
+        var restore = _bufferedModifierKeys
+            .Concat(_suppressedModifierKeys)
+            .Distinct()
+            .Select(modifier => CreateVirtualKeyInput(modifier, false))
+            .ToArray();
+        if (restore.Length > 0 &&
+            SendInput((uint)restore.Length, restore, Marshal.SizeOf<Input>()) != restore.Length)
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Windows could not restore held shortcut modifiers.");
+    }
+
+    private void ClearHeldKeyState()
+    {
+        _suppressedKeys.Clear();
+        _shortcutSuppressedKeys.Clear();
+        _physicalModifierKeys.Clear();
+        _bufferedModifierKeys.Clear();
+        _forwardedModifierKeys.Clear();
+        _suppressedModifierKeys.Clear();
+    }
+
+    private static bool TryGetModifierKey(
+        KeyboardHookData data,
+        out uint modifierKey,
+        out bool isWindowsModifier)
+    {
+        isWindowsModifier = false;
+        var extended = (data.Flags & 0x01) != 0;
+        modifierKey = data.VirtualKey switch
+        {
+            0xA2 => VkLeftControl,
+            0xA3 => VkRightControl,
+            0xA0 => VkLeftShift,
+            0xA1 => VkRightShift,
+            0xA4 => VkLeftAlt,
+            0xA5 => VkRightAlt,
+            VkControl => extended ? VkRightControl : VkLeftControl,
+            VkShift => data.ScanCode == 0x36 ? VkRightShift : VkLeftShift,
+            VkAlt => extended ? VkRightAlt : VkLeftAlt,
+            VkLeftWindows => VkLeftWindows,
+            VkRightWindows => VkRightWindows,
+            _ => 0
+        };
+        if (modifierKey is VkLeftWindows or VkRightWindows)
+        {
+            isWindowsModifier = true;
+            return true;
+        }
+        return modifierKey != 0;
+    }
+
+    private static Input CreateVirtualKeyInput(uint virtualKey, bool keyUp) => new()
+    {
+        Type = InputKeyboard,
+        Union = new InputUnion
+        {
+            Keyboard = new KeyboardInput
+            {
+                VirtualKey = (ushort)virtualKey,
+                Flags = keyUp ? KeyeventfKeyup : 0
+            }
+        }
+    };
+
+    private static Input CreateScanCodeInput(uint scanCode, bool keyUp) => new()
+    {
+        Type = InputKeyboard,
+        Union = new InputUnion
+        {
+            Keyboard = new KeyboardInput
+            {
+                ScanCode = (ushort)scanCode,
+                Flags = KeyeventfScancode | (keyUp ? KeyeventfKeyup : 0)
+            }
+        }
+    };
+
+    private static uint GetModifierVirtualKey(string modifier) => modifier switch
+    {
+        "Control" => VkLeftControl,
+        "Alt" => VkLeftAlt,
+        "Shift" => VkLeftShift,
+        _ => throw new InvalidDataException("A shortcut contains an unsupported modifier.")
+    };
+
+    private static ShortcutChord ValidateChord(ShortcutChord chord, bool requireModifier)
+    {
+        if (chord is null ||
+            !ShortcutScanCodes.ContainsKey(chord.Key) ||
+            chord.Modifiers is null ||
+            chord.Modifiers.Count > 3 ||
+            chord.Modifiers.Any(modifier => modifier is not ("Control" or "Alt" or "Shift")) ||
+            chord.Modifiers.Distinct(StringComparer.Ordinal).Count() != chord.Modifiers.Count)
+            throw new InvalidDataException("A shortcut contains an unsupported key or modifier.");
+
+        var modifiers = new[] { "Control", "Alt", "Shift" }
+            .Where(modifier => chord.Modifiers.Contains(modifier, StringComparer.Ordinal))
+            .ToArray();
+        if ((requireModifier && modifiers.Length == 0) ||
+            (modifiers.Contains("Control") && modifiers.Contains("Alt")))
+            throw new InvalidDataException(
+                requireModifier
+                    ? "A source shortcut must include Ctrl, Alt, or Shift; Ctrl+Alt is reserved for AltGr."
+                    : "Ctrl+Alt combinations are reserved for AltGr.");
+        if (modifiers.Contains("Alt") && chord.Key == "F4")
+            throw new InvalidDataException("Alt+F4 is reserved for the Windows close-window shortcut.");
+
+        return new ShortcutChord(chord.Key, modifiers);
     }
 
     private static bool HasShortcutModifier() =>
@@ -314,3 +698,5 @@ internal sealed class KeyboardRemapper : IDisposable
 }
 
 internal sealed record KeyAssignment(string Id, string Main, string Alt);
+internal sealed record ShortcutChord(string Key, IReadOnlyList<string> Modifiers);
+internal sealed record ShortcutAssignment(ShortcutChord Source, ShortcutChord Replacement);

@@ -140,13 +140,41 @@
             <span class="section-label">SYSTEM-WIDE REMAPPING</span>
             <h3 id="system-remap-title">Apply your layout system-wide</h3>
             <p>Native system-wide remapping is available only in the Windows desktop build. Re-apply after editing to sync changes.</p>
-            <p>Letters, numbers, punctuation, and Space remap; shortcuts and system keys stay native.</p>
-            <p id="system-remap-status" class="system-remap-status" role="status" aria-live="polite">This browser preview cannot change system typing. Open the Windows desktop app to apply a system-wide layout.</p>
+            <p>Letters, numbers, punctuation, and Space remap; custom shortcuts can be configured separately.</p>
+            <p id="system-remap-status" class="system-remap-status" role="status" aria-live="polite">This browser preview can edit and save layouts and shortcuts, but system-wide changes require the Windows desktop app.</p>
           </div>
           <div class="system-remap-controls">
             <button id="apply-system-layout" class="apply-button" type="button" disabled>Apply system-wide</button>
+            <button id="apply-system-shortcuts" class="apply-button" type="button" disabled>Apply shortcuts</button>
             <button id="stop-system-remap" class="reset-button" type="button" disabled>Stop remapping</button>
           </div>
+        </section>
+
+        <section class="shortcut-panel" aria-labelledby="shortcut-title">
+          <div class="shortcut-heading">
+            <div>
+              <span class="section-label">CUSTOM SHORTCUTS</span>
+              <h3 id="shortcut-title">Change system-wide shortcuts</h3>
+            </div>
+          </div>
+          <p class="shortcut-description">Record a source shortcut and the replacement key combination. Control, Alt, and Shift are supported; Windows shortcuts and Ctrl+Alt (AltGr) combinations are left native. Saved shortcuts are local to this device.</p>
+          <form id="shortcut-form" class="shortcut-form">
+            <div class="shortcut-capture-field">
+              <span class="section-label">WHEN I PRESS</span>
+              <button id="capture-shortcut-source" class="shortcut-capture" type="button">Record shortcut</button>
+              <span id="shortcut-source-value" class="shortcut-value">Not set</span>
+            </div>
+            <span class="shortcut-arrow" aria-hidden="true">→</span>
+            <div class="shortcut-capture-field">
+              <span class="section-label">SEND INSTEAD</span>
+              <button id="capture-shortcut-target" class="shortcut-capture" type="button">Record replacement</button>
+              <span id="shortcut-target-value" class="shortcut-value">Not set</span>
+            </div>
+            <button id="add-shortcut" class="apply-button" type="submit" disabled>Add shortcut</button>
+          </form>
+          <p id="shortcut-capture-help" class="shortcut-capture-help" role="status" aria-live="polite">Use Ctrl, Alt, or Shift with a key for the source. Replacement keys may be plain or modified.</p>
+          <p id="shortcut-status" class="shortcut-status" role="status" aria-live="polite"></p>
+          <div id="shortcut-list" class="shortcut-list" aria-live="polite"></div>
         </section>
       </section>
 

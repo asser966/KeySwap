@@ -142,6 +142,14 @@ const themes = {
 };
 
 const storageKey = 'keyswap-layout-v1';
+const supportedShortcutKeys = new Set([
+  ...Array.from(initialKeyLabels.keys()).filter(id =>
+    /^(Key[A-Z]|Digit[0-9])$/.test(id) ||
+    ['Backquote', 'Minus', 'Equal', 'BracketLeft', 'BracketRight', 'Backslash',
+      'Semicolon', 'Quote', 'Comma', 'Period', 'Slash', 'Space'].includes(id)),
+  'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12'
+]);
+const shortcutModifierOrder = ['Control', 'Alt', 'Shift'];
 const keyboard = document.querySelector('#keyboard');
 const form = document.querySelector('#assignment-form');
 const mainInput = document.querySelector('#main-legend');
@@ -171,8 +179,18 @@ const upgradeButton = document.querySelector('#upgrade-button');
 const managePlanButton = document.querySelector('#manage-plan-button');
 const settingsBillingHelp = document.querySelector('#settings-billing-help');
 const applySystemLayoutButton = document.querySelector('#apply-system-layout');
+const applySystemShortcutsButton = document.querySelector('#apply-system-shortcuts');
 const stopSystemRemapButton = document.querySelector('#stop-system-remap');
 const systemRemapStatus = document.querySelector('#system-remap-status');
+const shortcutForm = document.querySelector('#shortcut-form');
+const captureShortcutSourceButton = document.querySelector('#capture-shortcut-source');
+const captureShortcutTargetButton = document.querySelector('#capture-shortcut-target');
+const shortcutSourceValue = document.querySelector('#shortcut-source-value');
+const shortcutTargetValue = document.querySelector('#shortcut-target-value');
+const addShortcutButton = document.querySelector('#add-shortcut');
+const shortcutCaptureHelp = document.querySelector('#shortcut-capture-help');
+const shortcutStatus = document.querySelector('#shortcut-status');
+const shortcutList = document.querySelector('#shortcut-list');
 const authDialog = document.querySelector('#auth-dialog');
 const authTitle = document.querySelector('#auth-title');
 const authConfigMessage = document.querySelector('#auth-config-message');
@@ -229,8 +247,12 @@ let platformArchitectureDetected = Boolean(
   window.keySwapDesktop?.platformProfile || navigator.userAgentData?.architecture
 );
 let layouts = savedState.layouts;
+let shortcuts = savedState.shortcuts;
 let layout = layouts[language];
 let selectedId = null;
+let shortcutSource = null;
+let shortcutReplacement = null;
+let shortcutCaptureTarget = null;
 let toastTimer;
 
 function cloneInitialLayout() {
@@ -249,6 +271,52 @@ function createLanguageLayout(languageCode) {
 
 function createDefaultLayouts() {
   return Object.fromEntries(Object.keys(languages).map(code => [code, createLanguageLayout(code)]));
+}
+
+function normalizeShortcutChord(chord, requireModifier = false) {
+  if (!chord || typeof chord.key !== 'string' || !supportedShortcutKeys.has(chord.key) ||
+      !Array.isArray(chord.modifiers) ||
+      chord.modifiers.some(modifier => !shortcutModifierOrder.includes(modifier)) ||
+      new Set(chord.modifiers).size !== chord.modifiers.length)
+    throw new Error('Choose a supported key and valid modifiers.');
+
+  const modifiers = shortcutModifierOrder.filter(modifier => chord.modifiers.includes(modifier));
+  if ((requireModifier && modifiers.length === 0) ||
+      (modifiers.includes('Control') && modifiers.includes('Alt')))
+    throw new Error(requireModifier
+      ? 'A source shortcut must include Ctrl, Alt, or Shift. Ctrl+Alt combinations are reserved for AltGr.'
+      : 'Ctrl+Alt combinations are reserved for AltGr.');
+  if (modifiers.includes('Alt') && chord.key === 'F4')
+    throw new Error('Alt+F4 is reserved for the Windows close-window shortcut.');
+  return { key: chord.key, modifiers };
+}
+
+function normalizeShortcutMappings(mappings) {
+  if (!Array.isArray(mappings) || mappings.length > 32)
+    throw new Error('Add no more than 32 custom shortcuts.');
+
+  const sources = new Set();
+  return mappings.map(mapping => {
+    const source = normalizeShortcutChord(mapping.source, true);
+    const replacement = normalizeShortcutChord(mapping.replacement);
+    const sourceKey = `${source.modifiers.join('+')}|${source.key}`;
+    if (sources.has(sourceKey))
+      throw new Error('Each source shortcut can only be used once.');
+    sources.add(sourceKey);
+    if (source.key === replacement.key &&
+        source.modifiers.join('+') === replacement.modifiers.join('+'))
+      throw new Error('A shortcut cannot replace itself.');
+    return { source, replacement };
+  });
+}
+
+function isValidShortcutMappings(mappings) {
+  try {
+    normalizeShortcutMappings(mappings);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function detectPlatformProfile() {
@@ -342,7 +410,8 @@ function loadState() {
     language: 'en-US',
     theme: 'midnight',
     platformOverride: 'auto',
-    layouts: createDefaultLayouts()
+    layouts: createDefaultLayouts(),
+    shortcuts: []
   });
   let saved;
   try {
@@ -359,12 +428,13 @@ function loadState() {
       migrated.layouts['en-US'] = parsed;
       return migrated;
     }
-    const isValidState = parsed && parsed.version === 2 &&
+    const isValidState = parsed && [2, 3].includes(parsed.version) &&
       Object.keys(languages).includes(parsed.language) &&
       Object.keys(themes).includes(parsed.theme) &&
       parsed.layouts && typeof parsed.layouts === 'object' &&
       Object.entries(parsed.layouts).every(([code, rows]) =>
-        Object.keys(languages).includes(code) && isValidLayout(rows));
+        Object.keys(languages).includes(code) && isValidLayout(rows)) &&
+      (parsed.version === 2 || isValidShortcutMappings(parsed.shortcuts));
     if (isValidState) {
       return {
         ...defaults(),
@@ -373,7 +443,8 @@ function loadState() {
         platformOverride: platformOverrideOptions.includes(parsed.platformOverride)
           ? parsed.platformOverride
           : 'auto',
-        layouts: { ...createDefaultLayouts(), ...parsed.layouts }
+        layouts: { ...createDefaultLayouts(), ...parsed.layouts },
+        shortcuts: parsed.version === 3 ? normalizeShortcutMappings(parsed.shortcuts) : []
       };
     }
     saveStatus.textContent = 'Saved layout unreadable';
@@ -478,7 +549,9 @@ function updateEditor() {
 
 function persistLayout() {
   try {
-    localStorage.setItem(storageKey, JSON.stringify({ version: 2, language, theme, platformOverride, layouts }));
+    localStorage.setItem(storageKey, JSON.stringify({
+      version: 3, language, theme, platformOverride, layouts, shortcuts
+    }));
     saveStatus.textContent = 'Saved locally';
   } catch {
     saveStatus.textContent = 'Could not save';
@@ -1095,8 +1168,121 @@ function applyLanguageDirection() {
 function updateSystemRemapStatus(result) {
   systemRemapStatus.textContent = result.message;
   applySystemLayoutButton.disabled = false;
+  applySystemShortcutsButton.disabled = false;
   stopSystemRemapButton.disabled = !result.active;
 }
+
+const shortcutKeyLabels = {
+  Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']',
+  Backslash: '\\', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/',
+  Space: 'Space'
+};
+
+function formatShortcutChord(chord) {
+  const keyLabel = shortcutKeyLabels[chord.key] ||
+    (chord.key.startsWith('Key') ? chord.key.slice(3) :
+      chord.key.startsWith('Digit') ? chord.key.slice(5) : chord.key);
+  const modifiers = chord.modifiers.map(modifier => modifier === 'Control' ? 'Ctrl' : modifier);
+  return [...modifiers, keyLabel].join('+');
+}
+
+function updateShortcutCaptureDisplays() {
+  shortcutSourceValue.textContent = shortcutSource ? formatShortcutChord(shortcutSource) : 'Not set';
+  shortcutTargetValue.textContent = shortcutReplacement ? formatShortcutChord(shortcutReplacement) : 'Not set';
+  addShortcutButton.disabled = !shortcutSource || !shortcutReplacement;
+}
+
+function renderShortcutMappings() {
+  shortcutList.replaceChildren();
+  for (const [index, mapping] of shortcuts.entries()) {
+    const item = document.createElement('div');
+    item.className = 'shortcut-item';
+    const description = document.createElement('strong');
+    description.textContent = `${formatShortcutChord(mapping.source)} → ${formatShortcutChord(mapping.replacement)}`;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'shortcut-remove';
+    remove.textContent = 'Remove';
+    remove.setAttribute('aria-label', `Remove ${formatShortcutChord(mapping.source)} shortcut`);
+    remove.addEventListener('click', () => {
+      shortcuts.splice(index, 1);
+      persistLayout();
+      renderShortcutMappings();
+      shortcutStatus.textContent = 'Shortcut removed locally. Apply shortcuts in the Windows desktop app to update system-wide behavior.';
+    });
+    item.append(description, remove);
+    shortcutList.append(item);
+  }
+}
+
+function startShortcutCapture(target) {
+  shortcutCaptureTarget = target;
+  const isSource = target === 'source';
+  captureShortcutSourceButton.classList.toggle('is-recording', isSource);
+  captureShortcutTargetButton.classList.toggle('is-recording', !isSource);
+  captureShortcutSourceButton.textContent = isSource ? 'Press source shortcut…' : 'Record shortcut';
+  captureShortcutTargetButton.textContent = isSource ? 'Record replacement' : 'Press replacement…';
+  shortcutCaptureHelp.textContent = 'Press the key combination now. Press Escape to cancel.';
+  (isSource ? captureShortcutSourceButton : captureShortcutTargetButton).focus();
+}
+
+function stopShortcutCapture() {
+  shortcutCaptureTarget = null;
+  captureShortcutSourceButton.classList.remove('is-recording');
+  captureShortcutTargetButton.classList.remove('is-recording');
+  captureShortcutSourceButton.textContent = 'Record shortcut';
+  captureShortcutTargetButton.textContent = 'Record replacement';
+  shortcutCaptureHelp.textContent = 'Use Ctrl, Alt, or Shift with a key for the source. Replacement keys may be plain or modified.';
+}
+
+function captureShortcutKey(event) {
+  if (!shortcutCaptureTarget) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  if (event.key === 'Escape') {
+    stopShortcutCapture();
+    return;
+  }
+  if (event.repeat || ['Control', 'Alt', 'Shift', 'Meta'].includes(event.key)) return;
+
+  const chord = {
+    key: event.code,
+    modifiers: [
+      ...(event.ctrlKey ? ['Control'] : []),
+      ...(event.altKey ? ['Alt'] : []),
+      ...(event.shiftKey ? ['Shift'] : [])
+    ]
+  };
+  try {
+    const captured = normalizeShortcutChord(chord, shortcutCaptureTarget === 'source');
+    if (shortcutCaptureTarget === 'source') shortcutSource = captured;
+    else shortcutReplacement = captured;
+    updateShortcutCaptureDisplays();
+    shortcutStatus.textContent = '';
+    stopShortcutCapture();
+  } catch (error) {
+    shortcutCaptureHelp.textContent = `${error.message} Try another key combination.`;
+  }
+}
+
+shortcutForm.addEventListener('submit', event => {
+  event.preventDefault();
+  try {
+    const next = normalizeShortcutMappings([
+      ...shortcuts,
+      { source: shortcutSource, replacement: shortcutReplacement }
+    ]);
+    shortcuts = next;
+    shortcutSource = null;
+    shortcutReplacement = null;
+    updateShortcutCaptureDisplays();
+    renderShortcutMappings();
+    persistLayout();
+    shortcutStatus.textContent = 'Shortcut saved locally. Apply shortcuts in the Windows desktop app to activate it system-wide.';
+  } catch (error) {
+    shortcutStatus.textContent = error.message;
+  }
+});
 
 function configureSystemRemapping() {
   const desktop = window.keySwapDesktop;
@@ -1117,6 +1303,16 @@ function configureSystemRemapping() {
       applySystemLayoutButton.disabled = false;
     }
   });
+  applySystemShortcutsButton.addEventListener('click', async () => {
+    applySystemShortcutsButton.disabled = true;
+    systemRemapStatus.textContent = 'Applying custom shortcuts…';
+    try {
+      updateSystemRemapStatus(await desktop.applyShortcuts(shortcuts));
+    } catch (error) {
+      systemRemapStatus.textContent = `Could not apply shortcuts: ${error.message || 'Check the desktop app.'}`;
+      applySystemShortcutsButton.disabled = false;
+    }
+  });
   stopSystemRemapButton.addEventListener('click', async () => {
     stopSystemRemapButton.disabled = true;
     try {
@@ -1132,6 +1328,10 @@ function configureSystemRemapping() {
       systemRemapStatus.textContent = `Could not read remapping status: ${error.message || 'Check the desktop app.'}`;
     });
 }
+
+captureShortcutSourceButton.addEventListener('click', () => startShortcutCapture('source'));
+captureShortcutTargetButton.addEventListener('click', () => startShortcutCapture('replacement'));
+document.addEventListener('keydown', captureShortcutKey, true);
 
 form.addEventListener('submit', event => {
   event.preventDefault();
@@ -1297,5 +1497,7 @@ updateCompactMode();
 setAuthMode('sign-in');
 updateEditor();
 renderKeyboard();
+updateShortcutCaptureDisplays();
+renderShortcutMappings();
 initializeCloudAccount();
 configureSystemRemapping();
